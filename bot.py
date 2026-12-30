@@ -1,6 +1,7 @@
 import os
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 import discord
 from discord import app_commands
@@ -11,6 +12,9 @@ DB_PATH = os.getenv("DATABASE_PATH", "casino.sqlite3")
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
+
+# Create the parent directory when using a Railway volume such as /data.
+Path(DB_PATH).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
@@ -52,6 +56,13 @@ def setup_database():
                 FOREIGN KEY (table_id) REFERENCES game_tables(id) ON DELETE CASCADE
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS staff_roles (
+                guild_id INTEGER NOT NULL,
+                role_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, role_id)
+            )
+        """)
 
 
 def get_balance(guild_id: int, user_id: int) -> int:
@@ -81,6 +92,56 @@ def get_active_tables_for_player(guild_id: int, user_id: int):
             JOIN table_players p ON p.table_id=t.id
             WHERE t.guild_id=? AND t.status='active' AND p.user_id=?
         """, (guild_id, user_id)).fetchall()
+
+
+def get_staff_role_ids(guild_id: int) -> set[int]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT role_id FROM staff_roles WHERE guild_id=?",
+            (guild_id,)
+        ).fetchall()
+    return {int(row["role_id"]) for row in rows}
+
+
+def is_server_manager(member: discord.Member) -> bool:
+    permissions = member.guild_permissions
+    return permissions.administrator or permissions.manage_guild
+
+
+def has_staff_access(member: discord.Member) -> bool:
+    if is_server_manager(member):
+        return True
+    allowed_role_ids = get_staff_role_ids(member.guild.id)
+    return any(role.id in allowed_role_ids for role in member.roles)
+
+
+def staff_only():
+    async def predicate(interaction: discord.Interaction):
+        return (
+            interaction.guild is not None
+            and isinstance(interaction.user, discord.Member)
+            and has_staff_access(interaction.user)
+        )
+    return app_commands.check(predicate)
+
+
+def server_manager_only():
+    async def predicate(interaction: discord.Interaction):
+        return (
+            interaction.guild is not None
+            and isinstance(interaction.user, discord.Member)
+            and is_server_manager(interaction.user)
+        )
+    return app_commands.check(predicate)
+
+
+async def require_guild(interaction: discord.Interaction) -> bool:
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command can only be used inside a server.", ephemeral=True
+        )
+        return False
+    return True
 
 
 async def refresh_table_message(table_id: int, channel_id: int, message_id: int):
@@ -137,14 +198,20 @@ def build_table_embed(table_id: int):
     if players:
         lines = []
         for index, player in enumerate(players, start=1):
-            lines.append(f"`{index:>2}.` <@{player['user_id']}> — **{player['tokens']:,} tokens**")
+            lines.append(
+                f"`{index:>2}.` <@{player['user_id']}> — **{player['tokens']:,} tokens**"
+            )
         player_text = "\n".join(lines)
         if len(player_text) > 3900:
             player_text = player_text[:3850] + "\n…"
         embed.add_field(name=f"Players ({len(players)})", value=player_text, inline=False)
-        total = sum(int(p["tokens"]) for p in players)
+        total = sum(int(player["tokens"]) for player in players)
     else:
-        embed.add_field(name="Players (0)", value="No players have been added yet.", inline=False)
+        embed.add_field(
+            name="Players (0)",
+            value="No players have been added yet.",
+            inline=False
+        )
         total = 0
 
     embed.add_field(name="Total table balance", value=f"**{total:,} tokens**", inline=True)
@@ -152,27 +219,8 @@ def build_table_embed(table_id: int):
     return embed
 
 
-def staff_only():
-    async def predicate(interaction: discord.Interaction):
-        return bool(
-            interaction.user.guild_permissions.administrator
-            or interaction.user.guild_permissions.manage_guild
-        )
-    return app_commands.check(predicate)
-
-
-async def require_guild(interaction: discord.Interaction) -> bool:
-    if interaction.guild is None:
-        await interaction.response.send_message(
-            "This command can only be used inside a server.", ephemeral=True
-        )
-        return False
-    return True
-
-
 @bot.event
 async def on_ready():
-    setup_database()
     try:
         synced = await bot.tree.sync()
         print(f"Logged in as {bot.user}. Synced {len(synced)} slash commands.")
@@ -180,18 +228,103 @@ async def on_ready():
         print(f"Command sync failed: {exc}")
 
 
+# -------------------- STAFF ROLE MANAGEMENT --------------------
+
+staffrole_group = app_commands.Group(
+    name="staffrole",
+    description="Choose which server roles can use casino staff commands."
+)
+
+
+@staffrole_group.command(name="add", description="Allow a role to use casino staff commands.")
+@app_commands.describe(role="Role that should be allowed to manage casino tokens and tables")
+@server_manager_only()
+async def staffrole_add(interaction: discord.Interaction, role: discord.Role):
+    if not await require_guild(interaction):
+        return
+
+    with db() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO staff_roles (guild_id, role_id) VALUES (?, ?)",
+            (interaction.guild_id, role.id)
+        )
+
+    await interaction.response.send_message(
+        f"✅ {role.mention} can now use the casino staff commands.",
+        ephemeral=True
+    )
+
+
+@staffrole_group.command(name="remove", description="Remove a role's casino staff access.")
+@app_commands.describe(role="Role to remove from the casino staff list")
+@server_manager_only()
+async def staffrole_remove(interaction: discord.Interaction, role: discord.Role):
+    if not await require_guild(interaction):
+        return
+
+    with db() as conn:
+        cursor = conn.execute(
+            "DELETE FROM staff_roles WHERE guild_id=? AND role_id=?",
+            (interaction.guild_id, role.id)
+        )
+
+    if cursor.rowcount:
+        message = f"Removed {role.mention} from the casino staff roles."
+    else:
+        message = f"{role.mention} wasn't in the casino staff role list."
+
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@staffrole_group.command(name="list", description="Show roles allowed to use casino staff commands.")
+@server_manager_only()
+async def staffrole_list(interaction: discord.Interaction):
+    if not await require_guild(interaction):
+        return
+
+    role_ids = get_staff_role_ids(interaction.guild_id)
+    roles = [
+        interaction.guild.get_role(role_id)
+        for role_id in role_ids
+    ]
+    roles = [role for role in roles if role is not None]
+
+    embed = discord.Embed(
+        title="🛡️ Casino Staff Roles",
+        description=(
+            "\n".join(role.mention for role in roles)
+            if roles else "No staff roles have been configured."
+        ),
+        color=discord.Color.gold()
+    )
+    embed.set_footer(text="Server administrators and members with Manage Server always have access.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+bot.tree.add_command(staffrole_group)
+
+
+# -------------------- TOKEN COMMANDS --------------------
+
 @bot.tree.command(name="add", description="Add tokens to a participant.")
 @app_commands.describe(user="Participant", amount="Number of tokens to add")
 @staff_only()
-async def add_tokens(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 1_000_000_000]):
+async def add_tokens(
+    interaction: discord.Interaction,
+    user: discord.Member,
+    amount: app_commands.Range[int, 1, 1_000_000_000]
+):
     if not await require_guild(interaction):
         return
+
     current = get_balance(interaction.guild_id, user.id)
     new_balance = current + amount
     save_balance(interaction.guild_id, user, new_balance)
     await refresh_player_tables(interaction.guild_id, user.id)
+
     await interaction.response.send_message(
-        f"Added **{amount:,} tokens** to {user.mention}. New balance: **{new_balance:,} tokens**.",
+        f"Added **{amount:,} tokens** to {user.mention}. "
+        f"New balance: **{new_balance:,} tokens**.",
         ephemeral=True
     )
 
@@ -199,15 +332,22 @@ async def add_tokens(interaction: discord.Interaction, user: discord.Member, amo
 @bot.tree.command(name="deduct", description="Deduct tokens from a participant.")
 @app_commands.describe(user="Participant", amount="Number of tokens to deduct")
 @staff_only()
-async def deduct_tokens(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 1_000_000_000]):
+async def deduct_tokens(
+    interaction: discord.Interaction,
+    user: discord.Member,
+    amount: app_commands.Range[int, 1, 1_000_000_000]
+):
     if not await require_guild(interaction):
         return
+
     current = get_balance(interaction.guild_id, user.id)
     new_balance = max(0, current - amount)
     save_balance(interaction.guild_id, user, new_balance)
     await refresh_player_tables(interaction.guild_id, user.id)
+
     await interaction.response.send_message(
-        f"Deducted **{current - new_balance:,} tokens** from {user.mention}. New balance: **{new_balance:,} tokens**.",
+        f"Deducted **{current - new_balance:,} tokens** from {user.mention}. "
+        f"New balance: **{new_balance:,} tokens**.",
         ephemeral=True
     )
 
@@ -215,11 +355,17 @@ async def deduct_tokens(interaction: discord.Interaction, user: discord.Member, 
 @bot.tree.command(name="set", description="Set a participant's exact token balance.")
 @app_commands.describe(user="Participant", amount="New token balance")
 @staff_only()
-async def set_tokens(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 0, 1_000_000_000]):
+async def set_tokens(
+    interaction: discord.Interaction,
+    user: discord.Member,
+    amount: app_commands.Range[int, 0, 1_000_000_000]
+):
     if not await require_guild(interaction):
         return
+
     save_balance(interaction.guild_id, user, amount)
     await refresh_player_tables(interaction.guild_id, user.id)
+
     await interaction.response.send_message(
         f"Set {user.mention}'s balance to **{amount:,} tokens**.",
         ephemeral=True
@@ -230,6 +376,7 @@ async def set_tokens(interaction: discord.Interaction, user: discord.Member, amo
 async def balance(interaction: discord.Interaction):
     if not await require_guild(interaction):
         return
+
     amount = get_balance(interaction.guild_id, interaction.user.id)
     await interaction.response.send_message(
         f"💰 Your balance: **{amount:,} tokens**.",
@@ -241,6 +388,7 @@ async def balance(interaction: discord.Interaction):
 async def leaderboard(interaction: discord.Interaction):
     if not await require_guild(interaction):
         return
+
     with db() as conn:
         rows = conn.execute("""
             SELECT user_id, username, tokens
@@ -255,65 +403,108 @@ async def leaderboard(interaction: discord.Interaction):
         description="Top 25 participants by token balance.",
         color=discord.Color.gold()
     )
+
     if not rows:
         embed.description = "No participants have been added yet."
     else:
         lines = []
-        for i, row in enumerate(rows, start=1):
-            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`#{i}`")
+        for index, row in enumerate(rows, start=1):
+            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(index, f"`#{index}`")
             lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} tokens**")
         embed.add_field(name="Rankings", value="\n".join(lines), inline=False)
+
     await interaction.response.send_message(embed=embed)
 
 
-table_group = app_commands.Group(name="table", description="Manage active casino game tables.")
+# -------------------- GAME TABLE COMMANDS --------------------
+
+table_group = app_commands.Group(
+    name="table",
+    description="Manage active casino game tables."
+)
 
 
 @table_group.command(name="create", description="Create a game table in this channel.")
 @app_commands.describe(game="Name of the game, e.g. Poker or UNO")
 @staff_only()
-async def table_create(interaction: discord.Interaction, game: app_commands.Range[str, 1, 60]):
+async def table_create(interaction: discord.Interaction, game: str):
     if not await require_guild(interaction):
         return
+
+    game = game.strip()
+    if not game or len(game) > 60:
+        await interaction.response.send_message(
+            "Game name must be between 1 and 60 characters.",
+            ephemeral=True
+        )
+        return
+
     with db() as conn:
         cursor = conn.execute("""
-            INSERT INTO game_tables (guild_id, game_name, channel_id, message_id, status, created_at)
+            INSERT INTO game_tables
+                (guild_id, game_name, channel_id, message_id, status, created_at)
             VALUES (?, ?, ?, 0, 'active', ?)
-        """, (interaction.guild_id, game.strip(), interaction.channel_id, datetime.now(timezone.utc).isoformat()))
+        """, (
+            interaction.guild_id,
+            game,
+            interaction.channel_id,
+            datetime.now(timezone.utc).isoformat()
+        ))
         table_id = cursor.lastrowid
 
     embed = build_table_embed(table_id)
     await interaction.response.send_message(embed=embed)
     message = await interaction.original_response()
+
     with db() as conn:
-        conn.execute("UPDATE game_tables SET message_id=? WHERE id=?", (message.id, table_id))
-    await interaction.followup.send(f"Created **{game.strip()}** table `#{table_id}`.", ephemeral=True)
+        conn.execute(
+            "UPDATE game_tables SET message_id=? WHERE id=?",
+            (message.id, table_id)
+        )
+
+    await interaction.followup.send(
+        f"Created **{game}** table `#{table_id}`.",
+        ephemeral=True
+    )
 
 
 @table_group.command(name="add", description="Add a player to an active table.")
 @app_commands.describe(table_id="Table number", user="Player to add")
 @staff_only()
-async def table_add(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647], user: discord.Member):
+async def table_add(
+    interaction: discord.Interaction,
+    table_id: app_commands.Range[int, 1, 2_147_483_647],
+    user: discord.Member
+):
     if not await require_guild(interaction):
         return
+
     with db() as conn:
         table = conn.execute(
             "SELECT * FROM game_tables WHERE id=? AND guild_id=? AND status='active'",
             (table_id, interaction.guild_id)
         ).fetchone()
+
         if not table:
-            await interaction.response.send_message("That active table was not found.", ephemeral=True)
+            await interaction.response.send_message(
+                "That active table was not found.",
+                ephemeral=True
+            )
             return
+
         conn.execute(
             "INSERT OR IGNORE INTO table_players (table_id, user_id) VALUES (?, ?)",
             (table_id, user.id)
         )
+
     current = get_balance(interaction.guild_id, user.id)
     if current == 0:
         save_balance(interaction.guild_id, user, 0)
+
     await refresh_table_message(table_id, table["channel_id"], table["message_id"])
     await interaction.response.send_message(
-        f"Added {user.mention} to table `#{table_id}`. Balance: **{current:,} tokens**.",
+        f"Added {user.mention} to table `#{table_id}`. "
+        f"Balance: **{current:,} tokens**.",
         ephemeral=True
     )
 
@@ -321,76 +512,141 @@ async def table_add(interaction: discord.Interaction, table_id: app_commands.Ran
 @table_group.command(name="remove", description="Remove a player from an active table.")
 @app_commands.describe(table_id="Table number", user="Player to remove")
 @staff_only()
-async def table_remove(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647], user: discord.Member):
+async def table_remove(
+    interaction: discord.Interaction,
+    table_id: app_commands.Range[int, 1, 2_147_483_647],
+    user: discord.Member
+):
     if not await require_guild(interaction):
         return
+
     with db() as conn:
         table = conn.execute(
             "SELECT * FROM game_tables WHERE id=? AND guild_id=? AND status='active'",
             (table_id, interaction.guild_id)
         ).fetchone()
+
         if not table:
-            await interaction.response.send_message("That active table was not found.", ephemeral=True)
+            await interaction.response.send_message(
+                "That active table was not found.",
+                ephemeral=True
+            )
             return
+
         conn.execute(
             "DELETE FROM table_players WHERE table_id=? AND user_id=?",
             (table_id, user.id)
         )
+
     await refresh_table_message(table_id, table["channel_id"], table["message_id"])
     await interaction.response.send_message(
-        f"Removed {user.mention} from table `#{table_id}`.", ephemeral=True
+        f"Removed {user.mention} from table `#{table_id}`.",
+        ephemeral=True
     )
 
 
-@table_group.command(name="view", description="Show an active table's current players and balances.")
+@table_group.command(name="view", description="Post a public view of a table.")
 @app_commands.describe(table_id="Table number")
 @staff_only()
-async def table_view(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647]):
+async def table_view(
+    interaction: discord.Interaction,
+    table_id: app_commands.Range[int, 1, 2_147_483_647]
+):
     if not await require_guild(interaction):
         return
-    embed = build_table_embed(table_id)
-    if embed is None:
-        await interaction.response.send_message("That table was not found.", ephemeral=True)
-        return
+
     with db() as conn:
-        row = conn.execute(
-            "SELECT guild_id FROM game_tables WHERE id=?", (table_id,)
+        table = conn.execute(
+            "SELECT guild_id FROM game_tables WHERE id=?",
+            (table_id,)
         ).fetchone()
-    if row["guild_id"] != interaction.guild_id:
-        await interaction.response.send_message("That table was not found in this server.", ephemeral=True)
+
+    if not table or table["guild_id"] != interaction.guild_id:
+        await interaction.response.send_message(
+            "That table was not found in this server.",
+            ephemeral=True
+        )
         return
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    embed = build_table_embed(table_id)
+    await interaction.response.send_message(embed=embed, ephemeral=False)
 
 
 @table_group.command(name="close", description="Close a game table.")
 @app_commands.describe(table_id="Table number")
 @staff_only()
-async def table_close(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647]):
+async def table_close(
+    interaction: discord.Interaction,
+    table_id: app_commands.Range[int, 1, 2_147_483_647]
+):
     if not await require_guild(interaction):
         return
+
     with db() as conn:
         table = conn.execute(
             "SELECT * FROM game_tables WHERE id=? AND guild_id=? AND status='active'",
             (table_id, interaction.guild_id)
         ).fetchone()
+
         if not table:
-            await interaction.response.send_message("That active table was not found.", ephemeral=True)
+            await interaction.response.send_message(
+                "That active table was not found.",
+                ephemeral=True
+            )
             return
-        conn.execute("UPDATE game_tables SET status='closed' WHERE id=?", (table_id,))
-    await refresh_table_message(table_id, table["channel_id"], table["message_id"])
-    await interaction.response.send_message(f"Closed table `#{table_id}`.", ephemeral=True)
+
+        conn.execute(
+            "UPDATE game_tables SET status='closed' WHERE id=?",
+            (table_id,)
+        )
+
+    # Update the original table embed so it visibly shows CLOSED.
+    await refresh_table_message(
+        table_id,
+        table["channel_id"],
+        table["message_id"]
+    )
+
+    # Announce the closure publicly in the channel where the table was created.
+    channel = bot.get_channel(table["channel_id"])
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(table["channel_id"])
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            channel = None
+
+    if channel is not None:
+        try:
+            await channel.send(
+                f"🔴 **{table['game_name']} — Table #{table_id} is now CLOSED.**\n"
+                "This game table is no longer active."
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    await interaction.response.send_message(
+        f"Closed table `#{table_id}`.",
+        ephemeral=True
+    )
 
 
 bot.tree.add_command(table_group)
 
 
 @bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError
+):
     if isinstance(error, app_commands.CheckFailure):
-        message = "You need **Manage Server** or **Administrator** permission to use that command."
+        message = (
+            "You need Administrator, Manage Server, or a configured casino staff role "
+            "to use that command."
+        )
     else:
         print(f"Slash command error: {error!r}")
         message = "Something went wrong. Please try again or check the bot logs."
+
     if interaction.response.is_done():
         await interaction.followup.send(message, ephemeral=True)
     else:
