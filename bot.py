@@ -9,7 +9,7 @@ from discord.ext import commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DATABASE_PATH", "casino.sqlite3")
-TOKEN_EMOJI = "<:ruby:1543540233663021166>"
+TOKEN_EMOJI = "<:1543540233663021166:1587820328258904195>"
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
