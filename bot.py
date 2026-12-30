@@ -9,6 +9,7 @@ from discord.ext import commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DATABASE_PATH", "casino.sqlite3")
+TOKEN_EMOJI = "<:ruby:1543540233663021166>"
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
@@ -199,7 +200,7 @@ def build_table_embed(table_id: int):
         lines = []
         for index, player in enumerate(players, start=1):
             lines.append(
-                f"`{index:>2}.` <@{player['user_id']}> — **{player['tokens']:,} tokens**"
+                f"`{index:>2}.` <@{player['user_id']}> — **{player['tokens']:,} {TOKEN_EMOJI}**"
             )
         player_text = "\n".join(lines)
         if len(player_text) > 3900:
@@ -214,7 +215,7 @@ def build_table_embed(table_id: int):
         )
         total = 0
 
-    embed.add_field(name="Total table balance", value=f"**{total:,} tokens**", inline=True)
+    embed.add_field(name="Total table balance", value=f"**{total:,} {TOKEN_EMOJI}**", inline=True)
     embed.set_footer(text="Balances update when staff changes a player's tokens.")
     return embed
 
@@ -323,8 +324,8 @@ async def add_tokens(
     await refresh_player_tables(interaction.guild_id, user.id)
 
     await interaction.response.send_message(
-        f"Added **{amount:,} tokens** to {user.mention}. "
-        f"New balance: **{new_balance:,} tokens**.",
+        f"Added **{amount:,} {TOKEN_EMOJI}** to {user.mention}. "
+        f"New balance: **{new_balance:,} {TOKEN_EMOJI}**.",
         ephemeral=True
     )
 
@@ -346,8 +347,8 @@ async def deduct_tokens(
     await refresh_player_tables(interaction.guild_id, user.id)
 
     await interaction.response.send_message(
-        f"Deducted **{current - new_balance:,} tokens** from {user.mention}. "
-        f"New balance: **{new_balance:,} tokens**.",
+        f"Deducted **{current - new_balance:,} {TOKEN_EMOJI}** from {user.mention}. "
+        f"New balance: **{new_balance:,} {TOKEN_EMOJI}**.",
         ephemeral=True
     )
 
@@ -367,7 +368,7 @@ async def set_tokens(
     await refresh_player_tables(interaction.guild_id, user.id)
 
     await interaction.response.send_message(
-        f"Set {user.mention}'s balance to **{amount:,} tokens**.",
+        f"Set {user.mention}'s balance to **{amount:,} {TOKEN_EMOJI}**.",
         ephemeral=True
     )
 
@@ -379,7 +380,7 @@ async def balance(interaction: discord.Interaction):
 
     amount = get_balance(interaction.guild_id, interaction.user.id)
     await interaction.response.send_message(
-        f"💰 Your balance: **{amount:,} tokens**.",
+        f"Your balance: **{amount:,} {TOKEN_EMOJI}**.",
         ephemeral=True
     )
 
@@ -410,7 +411,7 @@ async def leaderboard(interaction: discord.Interaction):
         lines = []
         for index, row in enumerate(rows, start=1):
             medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(index, f"`#{index}`")
-            lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} tokens**")
+            lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} {TOKEN_EMOJI}**")
         embed.add_field(name="Rankings", value="\n".join(lines), inline=False)
 
     await interaction.response.send_message(embed=embed)
@@ -504,7 +505,7 @@ async def table_add(
     await refresh_table_message(table_id, table["channel_id"], table["message_id"])
     await interaction.response.send_message(
         f"Added {user.mention} to table `#{table_id}`. "
-        f"Balance: **{current:,} tokens**.",
+        f"Balance: **{current:,} {TOKEN_EMOJI}**.",
         ephemeral=True
     )
 
