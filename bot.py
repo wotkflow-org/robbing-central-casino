@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,34 +190,58 @@ def build_table_embed(table_id: int):
         """, (table["guild_id"], table_id)).fetchall()
 
     active = table["status"] == "active"
+    player_count = len(players)
+    progress = "▰" * player_count + "▱" * (10 - player_count)
+
     embed = discord.Embed(
-        title=f"🎰 {table['game_name']}",
-        description=f"**Table #{table_id}** · {'🟢 ACTIVE' if active else '🔴 CLOSED'}",
+        title=f"🎰  {table['game_name']}",
+        description=(
+            f"**TABLE #{table_id}**  ·  "
+            f"{'🟢 OPEN' if active else '🔴 CLOSED'}\n"
+            f"**{player_count}/10 players**  `{progress}`"
+        ),
         color=discord.Color.gold() if active else discord.Color.dark_grey(),
         timestamp=datetime.now(timezone.utc)
     )
 
     if players:
-        lines = []
-        for index, player in enumerate(players, start=1):
-            lines.append(
-                f"`{index:>2}.` <@{player['user_id']}> — **{player['tokens']:,} {TOKEN_EMOJI}**"
+        left_players = players[:5]
+        right_players = players[5:10]
+
+        def format_players(player_rows, start_rank):
+            if not player_rows:
+                return "—"
+            return "\n\n".join(
+                f"**{start_rank + index:02d}.** <@{player['user_id']}>\n"
+                f"`{player['tokens']:,}` {TOKEN_EMOJI}"
+                for index, player in enumerate(player_rows)
             )
-        player_text = "\n".join(lines)
-        if len(player_text) > 3900:
-            player_text = player_text[:3850] + "\n…"
-        embed.add_field(name=f"Players ({len(players)})", value=player_text, inline=False)
+
+        embed.add_field(
+            name="PLAYERS 01–05",
+            value=format_players(left_players, 1),
+            inline=True
+        )
+        embed.add_field(
+            name="PLAYERS 06–10",
+            value=format_players(right_players, 6),
+            inline=True
+        )
         total = sum(int(player["tokens"]) for player in players)
     else:
         embed.add_field(
-            name="Players (0)",
-            value="No players have been added yet.",
+            name="WAITING FOR PLAYERS",
+            value="No players have joined this table yet.",
             inline=False
         )
         total = 0
 
-    embed.add_field(name="Total table balance", value=f"**{total:,} {TOKEN_EMOJI}**", inline=True)
-    embed.set_footer(text="Balances update when staff changes a player's tokens.")
+    embed.add_field(
+        name="TOTAL TABLE BALANCE",
+        value=f"**{total:,} {TOKEN_EMOJI}**",
+        inline=False
+    )
+    embed.set_footer(text="Balances update automatically when staff adjusts tokens.")
     return embed
 
 
@@ -407,7 +432,7 @@ def build_leaderboard_embed(rows, page):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"`#{rank}`")
         lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} {TOKEN_EMOJI}**")
 
-    embed.add_field(name="Rankings", value="\n\n".join(lines), inline=False)
+    embed.add_field(name="Rankings", value="\\n".join(lines), inline=False)
     embed.set_footer(text=f"Showing {start + 1}–{start + len(page_rows)} of {len(rows)} participants")
     return embed
 
@@ -526,15 +551,33 @@ async def table_create(interaction: discord.Interaction, game: str):
     )
 
 
-@table_group.command(name="add", description="Add a player to an active table.")
-@app_commands.describe(table_id="Table number", user="Player to add")
+@table_group.command(name="add", description="Add one or multiple players to an active table.")
+@app_commands.describe(
+    user="Add one player",
+    users="Or add multiple players, separated by commas (mentions, IDs, or exact usernames)"
+)
 @staff_only()
 async def table_add(
     interaction: discord.Interaction,
     table_id: app_commands.Range[int, 1, 2_147_483_647],
-    user: discord.Member
+    user: discord.Member | None = None,
+    users: str | None = None
 ):
     if not await require_guild(interaction):
+        return
+
+    if user is None and not users:
+        await interaction.response.send_message(
+            "Provide a player in **user** or a comma-separated list in **users**.",
+            ephemeral=True
+        )
+        return
+
+    if user is not None and users:
+        await interaction.response.send_message(
+            "Use either **user** or **users**, not both.",
+            ephemeral=True
+        )
         return
 
     with db() as conn:
@@ -550,19 +593,109 @@ async def table_add(
             )
             return
 
-        conn.execute(
-            "INSERT OR IGNORE INTO table_players (table_id, user_id) VALUES (?, ?)",
-            (table_id, user.id)
-        )
+        current_ids = {
+            int(row["user_id"])
+            for row in conn.execute(
+                "SELECT user_id FROM table_players WHERE table_id=?",
+                (table_id,)
+            ).fetchall()
+        }
 
-    current = get_balance(interaction.guild_id, user.id)
-    if current == 0:
-        save_balance(interaction.guild_id, user, 0)
+        requested_members = []
+        unresolved = []
+
+        if user is not None:
+            requested_members = [user]
+        else:
+            parts = [part.strip() for part in users.split(",") if part.strip()]
+            if not parts:
+                await interaction.response.send_message(
+                    "Enter at least one player.",
+                    ephemeral=True
+                )
+                return
+
+            for part in parts:
+                mention_match = re.fullmatch(r"<@!?(\d+)>", part)
+                id_match = re.fullmatch(r"\d+", part)
+                member = None
+
+                if mention_match or id_match:
+                    member_id = int(
+                        mention_match.group(1) if mention_match else part
+                    )
+                    member = interaction.guild.get_member(member_id)
+                    if member is None:
+                        try:
+                            member = await interaction.guild.fetch_member(member_id)
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            member = None
+                else:
+                    matches = [
+                        candidate for candidate in interaction.guild.members
+                        if candidate.name.casefold() == part.casefold()
+                        or candidate.display_name.casefold() == part.casefold()
+                    ]
+                    if len(matches) == 1:
+                        member = matches[0]
+                    elif len(matches) > 1:
+                        unresolved.append(f"{part} (name is ambiguous; use a mention or ID)")
+                        continue
+
+                if member is None:
+                    unresolved.append(part)
+                else:
+                    requested_members.append(member)
+
+        if unresolved:
+            await interaction.response.send_message(
+                "I couldn't identify these players: " + ", ".join(unresolved) +
+                ". Use @mentions or user IDs in the comma-separated list.",
+                ephemeral=True
+            )
+            return
+
+        unique_members = []
+        seen_ids = set(current_ids)
+        for member in requested_members:
+            if member.id not in seen_ids:
+                unique_members.append(member)
+                seen_ids.add(member.id)
+
+        if not unique_members:
+            await interaction.response.send_message(
+                "Those players are already on this table.",
+                ephemeral=True
+            )
+            return
+
+        remaining_slots = 10 - len(current_ids)
+        if len(unique_members) > remaining_slots:
+            await interaction.response.send_message(
+                f"This table has **{len(current_ids)}/10** players and only "
+                f"**{remaining_slots}** slot(s) left. Remove players or choose a smaller list.",
+                ephemeral=True
+            )
+            return
+
+        for member in unique_members:
+            conn.execute(
+                "INSERT OR IGNORE INTO table_players (table_id, user_id) VALUES (?, ?)",
+                (table_id, member.id)
+            )
+            conn.execute("""
+                INSERT INTO balances (guild_id, user_id, username, tokens)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(guild_id, user_id)
+                DO UPDATE SET username=excluded.username
+            """, (interaction.guild_id, member.id, member.display_name))
 
     await refresh_table_message(table_id, table["channel_id"], table["message_id"])
+
+    mentions = ", ".join(member.mention for member in unique_members)
     await interaction.response.send_message(
-        f"Added {user.mention} to table `#{table_id}`. "
-        f"Balance: **{current:,} {TOKEN_EMOJI}**.",
+        f"Added **{len(unique_members)}** player(s) to table `#{table_id}`: {mentions}\n"
+        f"Table capacity: **{len(current_ids) + len(unique_members)}/10**.",
         ephemeral=True
     )
 
