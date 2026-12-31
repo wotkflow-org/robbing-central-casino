@@ -407,7 +407,7 @@ def build_leaderboard_embed(rows, page):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"`#{rank}`")
         lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} {TOKEN_EMOJI}**")
 
-    embed.add_field(name="Rankings", value="\\n".join(lines), inline=False)
+    embed.add_field(name="Rankings", value="\n\n".join(lines), inline=False)
     embed.set_footer(text=f"Showing {start + 1}–{start + len(page_rows)} of {len(rows)} participants")
     return embed
 
