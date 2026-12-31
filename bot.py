@@ -385,7 +385,75 @@ async def balance(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="leaderboard", description="Show the richest event participants.")
+def build_leaderboard_embed(rows, page):
+    per_page = 10
+    total_pages = max(1, (len(rows) + per_page - 1) // per_page)
+    start = page * per_page
+    page_rows = rows[start:start + per_page]
+
+    embed = discord.Embed(
+        title="🏆 Robbing Central Casino Leaderboard",
+        description=f"All participants ranked by token balance. Page **{page + 1}/{total_pages}**",
+        color=discord.Color.gold()
+    )
+
+    if not rows:
+        embed.description = "No participants have been added yet."
+        return embed
+
+    lines = []
+    for offset, row in enumerate(page_rows):
+        rank = start + offset + 1
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"`#{rank}`")
+        lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} {TOKEN_EMOJI}**")
+
+    embed.add_field(name="Rankings", value="\\n".join(lines), inline=False)
+    embed.set_footer(text=f"Showing {start + 1}–{start + len(page_rows)} of {len(rows)} participants")
+    return embed
+
+
+class LeaderboardView(discord.ui.View):
+    def __init__(self, rows, owner_id):
+        super().__init__(timeout=180)
+        self.rows = rows
+        self.owner_id = owner_id
+        self.page = 0
+        self.total_pages = max(1, (len(rows) + 9) // 10)
+        self.update_buttons()
+
+    def update_buttons(self):
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.total_pages - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Only the person who opened this leaderboard can change its page.",
+                ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary)
+    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = max(0, self.page - 1)
+        self.update_buttons()
+        await interaction.response.edit_message(
+            embed=build_leaderboard_embed(self.rows, self.page),
+            view=self
+        )
+
+    @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self.update_buttons()
+        await interaction.response.edit_message(
+            embed=build_leaderboard_embed(self.rows, self.page),
+            view=self
+        )
+
+
+@bot.tree.command(name="leaderboard", description="Show all event participants ranked by token balance.")
 async def leaderboard(interaction: discord.Interaction):
     if not await require_guild(interaction):
         return
@@ -396,25 +464,14 @@ async def leaderboard(interaction: discord.Interaction):
             FROM balances
             WHERE guild_id=?
             ORDER BY tokens DESC, username COLLATE NOCASE ASC
-            LIMIT 25
         """, (interaction.guild_id,)).fetchall()
 
-    embed = discord.Embed(
-        title="🏆 Robbing Central Casino Leaderboard",
-        description="Top 25 participants by token balance.",
-        color=discord.Color.gold()
+    rows = [dict(row) for row in rows]
+    view = LeaderboardView(rows, interaction.user.id)
+    await interaction.response.send_message(
+        embed=build_leaderboard_embed(rows, 0),
+        view=view
     )
-
-    if not rows:
-        embed.description = "No participants have been added yet."
-    else:
-        lines = []
-        for index, row in enumerate(rows, start=1):
-            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(index, f"`#{index}`")
-            lines.append(f"{medal} <@{row['user_id']}> — **{row['tokens']:,} {TOKEN_EMOJI}**")
-        embed.add_field(name="Rankings", value="\n".join(lines), inline=False)
-
-    await interaction.response.send_message(embed=embed)
 
 
 # -------------------- GAME TABLE COMMANDS --------------------
