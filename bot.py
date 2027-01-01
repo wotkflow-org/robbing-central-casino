@@ -65,6 +65,26 @@ def setup_database():
                 PRIMARY KEY (guild_id, role_id)
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS poker_tables (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL DEFAULT 0,
+                big_blind INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS poker_players (
+                table_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY (table_id, user_id),
+                FOREIGN KEY (table_id) REFERENCES poker_tables(id) ON DELETE CASCADE
+            )
+        """)
 
 
 def get_balance(guild_id: int, user_id: int) -> int:
@@ -83,7 +103,7 @@ def save_balance(guild_id: int, user: discord.User | discord.Member, tokens: int
             VALUES (?, ?, ?, ?)
             ON CONFLICT(guild_id, user_id)
             DO UPDATE SET username=excluded.username, tokens=excluded.tokens
-        """, (guild_id, user.id, user.display_name, tokens))
+        """, (guild_id, user.id, getattr(user, "display_name", getattr(user, "name", str(user.id))), tokens))
 
 
 def get_active_tables_for_player(guild_id: int, user_id: int):
@@ -822,6 +842,658 @@ async def table_close(
 
 
 bot.tree.add_command(table_group)
+
+
+
+
+# -------------------- TEXAS HOLD'EM POKER --------------------
+
+POKER_MAX_PLAYERS = 5
+POKER_GAMES = {}
+
+
+def poker_card_text(card):
+    rank, suit = card
+    symbols = {"S": "♠️", "H": "♥️", "D": "♦️", "C": "♣️"}
+    names = {11: "J", 12: "Q", 13: "K", 14: "A"}
+    return f"{names.get(rank, str(rank))}{symbols[suit]}"
+
+
+def poker_cards_text(cards):
+    return "  ".join(f"`{poker_card_text(card)}`" for card in cards) if cards else "—"
+
+
+def poker_deck():
+    import random
+    deck = [(rank, suit) for suit in "SHDC" for rank in range(2, 15)]
+    random.shuffle(deck)
+    return deck
+
+
+def poker_five_card_rank(cards):
+    values = sorted((card[0] for card in cards), reverse=True)
+    counts = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+
+    groups = sorted(((count, value) for value, count in counts.items()), reverse=True)
+    unique = sorted(set(values), reverse=True)
+    flush = len({card[1] for card in cards}) == 1
+
+    straight_high = 0
+    if len(unique) == 5:
+        if unique[0] - unique[-1] == 4:
+            straight_high = unique[0]
+        elif unique == [14, 5, 4, 3, 2]:
+            straight_high = 5
+
+    if flush and straight_high:
+        return (8, straight_high)
+    if groups[0][0] == 4:
+        quad = groups[0][1]
+        kicker = max(value for value in values if value != quad)
+        return (7, quad, kicker)
+    if groups[0][0] == 3 and groups[1][0] == 2:
+        return (6, groups[0][1], groups[1][1])
+    if flush:
+        return (5, *values)
+    if straight_high:
+        return (4, straight_high)
+    if groups[0][0] == 3:
+        trip = groups[0][1]
+        kickers = sorted((value for value in values if value != trip), reverse=True)
+        return (3, trip, *kickers)
+    pairs = sorted((value for count, value in groups if count == 2), reverse=True)
+    if len(pairs) == 2:
+        kicker = max(value for value in values if value not in pairs)
+        return (2, pairs[0], pairs[1], kicker)
+    if len(pairs) == 1:
+        pair = pairs[0]
+        kickers = sorted((value for value in values if value != pair), reverse=True)
+        return (1, pair, *kickers)
+    return (0, *values)
+
+
+def poker_best_hand(cards):
+    from itertools import combinations
+    return max(poker_five_card_rank(list(combo)) for combo in combinations(cards, 5))
+
+
+def poker_hand_name(rank):
+    names = {
+        8: "Straight flush", 7: "Four of a kind", 6: "Full house",
+        5: "Flush", 4: "Straight", 3: "Three of a kind",
+        2: "Two pair", 1: "One pair", 0: "High card"
+    }
+    return names[rank[0]]
+
+
+def poker_get_table(table_id, guild_id):
+    with db() as conn:
+        table = conn.execute(
+            "SELECT * FROM poker_tables WHERE id=? AND guild_id=?",
+            (table_id, guild_id)
+        ).fetchone()
+        if not table:
+            return None, []
+        players = conn.execute(
+            "SELECT user_id FROM poker_players WHERE table_id=? ORDER BY joined_at, user_id",
+            (table_id,)
+        ).fetchall()
+    return table, [int(row["user_id"]) for row in players]
+
+
+def poker_table_embed(table_id):
+    with db() as conn:
+        table = conn.execute(
+            "SELECT * FROM poker_tables WHERE id=?", (table_id,)
+        ).fetchone()
+        if not table:
+            return None
+        players = conn.execute("""
+            SELECT p.user_id, COALESCE(b.tokens, 0) AS tokens
+            FROM poker_players p
+            LEFT JOIN balances b ON b.user_id=p.user_id AND b.guild_id=?
+            WHERE p.table_id=?
+            ORDER BY p.joined_at, p.user_id
+        """, (table["guild_id"], table_id)).fetchall()
+
+    status = table["status"]
+    status_text = {
+        "waiting": "🟢 WAITING FOR PLAYERS",
+        "playing": "🟡 GAME IN PROGRESS",
+        "finished": "🏁 HAND FINISHED",
+        "closed": "🔴 CLOSED"
+    }.get(status, status.upper())
+    lines = [
+        f"**Seat {i + 1}:** <@{row['user_id']}> · **{int(row['tokens']):,}** {TOKEN_EMOJI}"
+        for i, row in enumerate(players)
+    ]
+    while len(lines) < POKER_MAX_PLAYERS:
+        lines.append(f"**Seat {len(lines) + 1}:** *Available*")
+
+    embed = discord.Embed(
+        title=f"♠️ Texas Hold'em — Table #{table_id}",
+        description=(
+            f"{status_text}\n\n"
+            f"**Small blind:** {int(table['big_blind']) // 2:,} {TOKEN_EMOJI}\n"
+            f"**Big blind:** {int(table['big_blind']):,} {TOKEN_EMOJI}\n"
+            f"**Players:** {len(players)}/{POKER_MAX_PLAYERS}\n\n"
+            + "\n".join(lines)
+        ),
+        color=discord.Color.gold() if status == "waiting" else discord.Color.dark_grey()
+    )
+    embed.set_footer(text="Join using the button below. Your cards are sent privately by DM.")
+    return embed
+
+
+async def poker_refresh_table(table_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT channel_id, message_id FROM poker_tables WHERE id=?",
+            (table_id,)
+        ).fetchone()
+    if not row or not row["message_id"]:
+        return
+    channel = bot.get_channel(row["channel_id"])
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(row["channel_id"])
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+    try:
+        message = await channel.fetch_message(row["message_id"])
+        table, _ = poker_get_table(table_id, message.guild.id)
+        view = PokerLobbyView(table_id) if table and table["status"] == "waiting" else None
+        await message.edit(embed=poker_table_embed(table_id), view=view)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
+        pass
+
+
+class PokerLobbyView(discord.ui.View):
+    def __init__(self, table_id):
+        super().__init__(timeout=None)
+        self.table_id = table_id
+
+    @discord.ui.button(label="Join Table", emoji="🪑", style=discord.ButtonStyle.success, custom_id="poker:join")
+    async def join_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Join from the server table message.", ephemeral=True)
+            return
+
+        table, players = poker_get_table(self.table_id, interaction.guild.id)
+        if not table or table["status"] != "waiting":
+            await interaction.response.send_message("This poker table is no longer accepting players.", ephemeral=True)
+            return
+        if interaction.user.id in players:
+            await interaction.response.send_message("You're already seated at this table.", ephemeral=True)
+            return
+        if len(players) >= POKER_MAX_PLAYERS:
+            await interaction.response.send_message("This table is full (5/5).", ephemeral=True)
+            return
+
+        balance_now = get_balance(interaction.guild.id, interaction.user.id)
+        minimum = int(table["big_blind"])
+        if balance_now < minimum:
+            await interaction.response.send_message(
+                f"You need at least **{minimum:,} {TOKEN_EMOJI}** to join this table.",
+                ephemeral=True
+            )
+            return
+
+        with db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO poker_players (table_id, user_id, joined_at) VALUES (?, ?, ?)",
+                (self.table_id, interaction.user.id, datetime.now(timezone.utc).isoformat())
+            )
+        await interaction.response.send_message("🪑 You're seated at the poker table!", ephemeral=True)
+        await poker_refresh_table(self.table_id)
+
+
+class PokerRaiseModal(discord.ui.Modal):
+    def __init__(self, game, user_id):
+        super().__init__(title="Bet / Raise")
+        self.game = game
+        self.user_id = user_id
+        self.amount = discord.ui.TextInput(
+            label="Total amount to put in this round",
+            placeholder="Example: 200",
+            required=True,
+            max_length=12
+        )
+        self.add_item(self.amount)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your turn.", ephemeral=True)
+            return
+        try:
+            amount = int(str(self.amount.value).replace(",", "").strip())
+        except ValueError:
+            await interaction.response.send_message("Enter a whole-number token amount.", ephemeral=True)
+            return
+        await self.game.player_action(interaction, "raise", amount)
+
+
+class PokerActionView(discord.ui.View):
+    def __init__(self, game, user_id):
+        super().__init__(timeout=900)
+        self.game = game
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("These buttons aren't for you.", ephemeral=True)
+            return False
+        if self.game.finished or self.game.current_player() != self.user_id:
+            await interaction.response.send_message("It isn't your turn anymore.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Check / Call", emoji="🤝", style=discord.ButtonStyle.primary)
+    async def call_button(self, interaction, button):
+        await self.game.player_action(interaction, "call")
+
+    @discord.ui.button(label="Bet / Raise", emoji="⬆️", style=discord.ButtonStyle.success)
+    async def raise_button(self, interaction, button):
+        await interaction.response.send_modal(PokerRaiseModal(self.game, self.user_id))
+
+    @discord.ui.button(label="Fold", emoji="🏳️", style=discord.ButtonStyle.danger)
+    async def fold_button(self, interaction, button):
+        await self.game.player_action(interaction, "fold")
+
+
+class PokerGame:
+    def __init__(self, table_id, guild_id, channel_id, players, big_blind):
+        self.table_id = table_id
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.players = list(players)
+        self.big_blind = int(big_blind)
+        self.small_blind = self.big_blind // 2
+        self.deck = poker_deck()
+        self.hands = {user_id: [self.deck.pop(), self.deck.pop()] for user_id in self.players}
+        self.community = []
+        self.contributions = {user_id: 0 for user_id in self.players}
+        self.total_contributions = {user_id: 0 for user_id in self.players}
+        self.folded = set()
+        self.current_bets = {user_id: 0 for user_id in self.players}
+        self.current_bet = 0
+        self.pot = 0
+        self.round_name = "Pre-flop"
+        self.finished = False
+        self.turn_index = 0
+        self.last_raiser = None
+        self.acted = set()
+        self.lock = __import__("asyncio").Lock()
+
+    def current_player(self):
+        if self.finished:
+            return None
+        for offset in range(len(self.players)):
+            user_id = self.players[(self.turn_index + offset) % len(self.players)]
+            if user_id not in self.folded and self.current_bets[user_id] < 10**30:
+                return user_id
+        return None
+
+    def next_player(self):
+        for _ in range(len(self.players)):
+            self.turn_index = (self.turn_index + 1) % len(self.players)
+            user_id = self.players[self.turn_index]
+            if user_id not in self.folded:
+                return user_id
+        return None
+
+    async def send_private_hands(self):
+        for user_id in self.players:
+            user = bot.get_user(user_id)
+            if user is None:
+                try:
+                    user = await bot.fetch_user(user_id)
+                except discord.HTTPException:
+                    return False
+            embed = discord.Embed(
+                title=f"♠️ Your private hand — Table #{self.table_id}",
+                description=(
+                    f"**Your cards:** {poker_cards_text(self.hands[user_id])}\\n"
+                    "Keep these cards private. Your turn actions will arrive in a separate DM."
+                ),
+                color=discord.Color.dark_purple()
+            )
+            try:
+                await user.send(embed=embed)
+            except discord.Forbidden:
+                return False
+        return True
+
+    async def send_turn(self):
+        if self.finished:
+            return
+        user_id = self.current_player()
+        if user_id is None:
+            await self.finish_hand()
+            return
+        user = bot.get_user(user_id)
+        if user is None:
+            try:
+                user = await bot.fetch_user(user_id)
+            except discord.HTTPException:
+                await self.player_action(None, "fold", actor_id=user_id)
+                return
+        owed = max(0, self.current_bet - self.current_bets[user_id])
+        embed = discord.Embed(
+            title=f"♠️ Your turn — Table #{self.table_id}",
+            description=(
+                f"**Round:** {self.round_name}\n"
+                f"**Your cards:** {poker_cards_text(self.hands[user_id])}\n"
+                f"**Community:** {poker_cards_text(self.community)}\n\n"
+                f"**Pot:** {self.pot:,} {TOKEN_EMOJI}\n"
+                f"**To call:** {owed:,} {TOKEN_EMOJI}\n"
+                f"**Your balance:** {get_balance(self.guild_id, user_id):,} {TOKEN_EMOJI}\n\n"
+                "Use the buttons below. Your cards are private."
+            ),
+            color=discord.Color.dark_purple()
+        )
+        try:
+            await user.send(embed=embed, view=PokerActionView(self, user_id))
+        except discord.Forbidden:
+            await self.finish_hand(forced_winner=None, reason=f"<@{user_id}> has DMs disabled; hand cancelled.")
+            return
+
+        channel = bot.get_channel(self.channel_id)
+        if channel:
+            try:
+                await channel.send(f"🎯 It's <@{user_id}>'s turn. Check your DMs.")
+            except discord.HTTPException:
+                pass
+
+    async def player_action(self, interaction, action, amount=0, actor_id=None):
+        async with self.lock:
+            user_id = actor_id if actor_id is not None else interaction.user.id
+            if self.finished or self.current_player() != user_id:
+                if interaction is not None:
+                    await interaction.response.send_message("It isn't your turn anymore.", ephemeral=True)
+                return
+
+            owed = max(0, self.current_bet - self.current_bets[user_id])
+            if action == "fold":
+                self.folded.add(user_id)
+            elif action == "call":
+                if owed > 0:
+                    available = get_balance(self.guild_id, user_id)
+                    if owed >= available:
+                        if interaction is not None:
+                            await interaction.response.send_message(
+                                "You don't have enough tokens to call. Use Bet / Raise for a smaller legal raise, or fold.",
+                                ephemeral=True
+                            )
+                        return
+                    save_balance(self.guild_id, bot.get_user(user_id) or discord.Object(id=user_id),
+                                 available - owed)
+                    self.current_bets[user_id] += owed
+                    self.total_contributions[user_id] += owed
+                    self.pot += owed
+                self.acted.add(user_id)
+            elif action == "raise":
+                available = get_balance(self.guild_id, user_id)
+                min_total = self.current_bet + self.big_blind
+                if amount < min_total or amount > available:
+                    if interaction is not None:
+                        await interaction.response.send_message(
+                            f"Enter a total round contribution between **{min_total:,}** and **{available:,}** tokens.",
+                            ephemeral=True
+                        )
+                    return
+                additional = amount - self.current_bets[user_id]
+                if additional <= 0 or additional >= available:
+                    if interaction is not None:
+                        await interaction.response.send_message(
+                            "Your raise must be higher than the current bet and cannot use your entire remaining balance.",
+                            ephemeral=True
+                        )
+                    return
+                save_balance(self.guild_id, bot.get_user(user_id) or discord.Object(id=user_id),
+                             available - additional)
+                self.current_bets[user_id] = amount
+                self.total_contributions[user_id] += additional
+                self.pot += additional
+                self.current_bet = amount
+                self.last_raiser = user_id
+                self.acted = {user_id}
+
+            if interaction is not None:
+                await interaction.response.send_message("Action accepted.", ephemeral=True)
+
+            alive = [pid for pid in self.players if pid not in self.folded]
+            if len(alive) == 1:
+                await self.finish_hand(forced_winner=alive[0])
+                return
+
+            # Advance if every remaining player has matched the current bet and acted.
+            if all(pid in self.acted and self.current_bets[pid] == self.current_bet for pid in alive):
+                await self.advance_round()
+                return
+
+            self.next_player()
+            await self.send_turn()
+
+    async def advance_round(self):
+        if self.finished:
+            return
+        self.current_bets = {user_id: 0 for user_id in self.players}
+        self.current_bet = 0
+        self.acted.clear()
+        self.last_raiser = None
+        if self.round_name == "Pre-flop":
+            self.community.extend([self.deck.pop(), self.deck.pop(), self.deck.pop()])
+            self.round_name = "Flop"
+        elif self.round_name == "Flop":
+            self.community.append(self.deck.pop())
+            self.round_name = "Turn"
+        elif self.round_name == "Turn":
+            self.community.append(self.deck.pop())
+            self.round_name = "River"
+        else:
+            await self.finish_hand()
+            return
+        self.turn_index = 0
+        channel = bot.get_channel(self.channel_id)
+        if channel:
+            await channel.send(
+                f"🃏 **{self.round_name}** — Community cards: {poker_cards_text(self.community)}\n"
+                f"Pot: **{self.pot:,} {TOKEN_EMOJI}**"
+            )
+        await self.send_turn()
+
+    async def finish_hand(self, forced_winner=None, reason=None):
+        if self.finished:
+            return
+        self.finished = True
+        if reason:
+            winners = []
+            hand_label = "Cancelled"
+        elif forced_winner is None and len([pid for pid in self.players if pid not in self.folded]) > 1:
+            # Complete the board if the betting ends early, then compare hands.
+            while len(self.community) < 5:
+                if len(self.community) == 0:
+                    self.community.extend([self.deck.pop(), self.deck.pop(), self.deck.pop()])
+                else:
+                    self.community.append(self.deck.pop())
+            contenders = [pid for pid in self.players if pid not in self.folded]
+            ranked = {pid: poker_best_hand(self.hands[pid] + self.community) for pid in contenders}
+            best = max(ranked.values())
+            winners = [pid for pid, rank in ranked.items() if rank == best]
+            hand_label = poker_hand_name(best)
+        elif forced_winner is not None:
+            winners = [forced_winner]
+            hand_label = "Everyone else folded"
+        else:
+            winners = []
+            hand_label = "Cancelled"
+
+        if reason:
+            for user_id, contributed in self.total_contributions.items():
+                if contributed:
+                    user = bot.get_user(user_id) or discord.Object(id=user_id)
+                    save_balance(
+                        self.guild_id, user,
+                        get_balance(self.guild_id, user_id) + contributed
+                    )
+        elif winners:
+            share, remainder = divmod(self.pot, len(winners))
+            for index, user_id in enumerate(winners):
+                payout = share + (1 if index < remainder else 0)
+                user = bot.get_user(user_id) or discord.Object(id=user_id)
+                save_balance(self.guild_id, user, get_balance(self.guild_id, user_id) + payout)
+
+        channel = bot.get_channel(self.channel_id)
+        if channel:
+            if winners:
+                winner_text = ", ".join(f"<@{pid}>" for pid in winners)
+                description = (
+                    f"**Winner(s):** {winner_text}\n"
+                    f"**Hand:** {hand_label}\n"
+                    f"**Pot awarded:** {self.pot:,} {TOKEN_EMOJI}\n"
+                    f"**Community cards:** {poker_cards_text(self.community)}"
+                )
+            else:
+                description = reason or "The hand was cancelled."
+            await channel.send(embed=discord.Embed(
+                title=f"🏆 Poker — Table #{self.table_id} Result",
+                description=description,
+                color=discord.Color.gold()
+            ))
+
+        with db() as conn:
+            conn.execute(
+                "UPDATE poker_tables SET status='finished' WHERE id=?",
+                (self.table_id,)
+            )
+        await poker_refresh_table(self.table_id)
+
+
+class PokerCommands(app_commands.Group):
+    pass
+
+
+poker_group = app_commands.Group(name="poker", description="Play Texas Hold'em poker for casino tokens.")
+
+
+@poker_group.command(name="table", description="Create a public poker table with a Join button.")
+@app_commands.describe(big_blind="Big blind amount; the small blind is automatically half.")
+@staff_only()
+async def poker_table(interaction: discord.Interaction, big_blind: app_commands.Range[int, 2, 1_000_000_000]):
+    if not await require_guild(interaction):
+        return
+    if big_blind % 2:
+        await interaction.response.send_message(
+            "The big blind must be an even number so the small blind is exactly half.",
+            ephemeral=True
+        )
+        return
+    with db() as conn:
+        cursor = conn.execute("""
+            INSERT INTO poker_tables (guild_id, channel_id, message_id, big_blind, status, created_at)
+            VALUES (?, ?, 0, ?, 'waiting', ?)
+        """, (
+            interaction.guild_id, interaction.channel_id, big_blind,
+            datetime.now(timezone.utc).isoformat()
+        ))
+        table_id = cursor.lastrowid
+
+    await interaction.response.send_message(
+        embed=poker_table_embed(table_id),
+        view=PokerLobbyView(table_id)
+    )
+    message = await interaction.original_response()
+    with db() as conn:
+        conn.execute("UPDATE poker_tables SET message_id=? WHERE id=?", (message.id, table_id))
+    await interaction.followup.send(f"Created poker table `#{table_id}`.", ephemeral=True)
+
+
+@poker_group.command(name="start", description="Start a waiting poker table.")
+@app_commands.describe(table_id="Poker table number")
+@staff_only()
+async def poker_start(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647]):
+    if not await require_guild(interaction):
+        return
+    table, players = poker_get_table(table_id, interaction.guild_id)
+    if not table or table["status"] != "waiting":
+        await interaction.response.send_message("That waiting poker table wasn't found.", ephemeral=True)
+        return
+    if len(players) < 2:
+        await interaction.response.send_message("At least 2 players are required to start poker.", ephemeral=True)
+        return
+    big_blind = int(table["big_blind"])
+    insufficient = [pid for pid in players if get_balance(interaction.guild_id, pid) < big_blind]
+    if insufficient:
+        await interaction.response.send_message(
+            "These players need at least the big blind to play: " +
+            ", ".join(f"<@{pid}>" for pid in insufficient),
+            ephemeral=True
+        )
+        return
+
+    # Charge blinds before dealing. Seat 1 posts the small blind; seat 2 posts the big blind.
+    small_blind = big_blind // 2
+    for index, user_id in enumerate(players[:2]):
+        blind = small_blind if index == 0 else big_blind
+        user = interaction.guild.get_member(user_id) or discord.Object(id=user_id)
+        save_balance(interaction.guild_id, user, get_balance(interaction.guild_id, user_id) - blind)
+
+    with db() as conn:
+        conn.execute("UPDATE poker_tables SET status='playing' WHERE id=?", (table_id,))
+    game = PokerGame(table_id, interaction.guild_id, interaction.channel_id, players, big_blind)
+    game.pot = small_blind + big_blind
+    game.total_contributions[players[0]] = small_blind
+    game.total_contributions[players[1]] = big_blind
+    game.current_bets[players[0]] = small_blind
+    game.current_bets[players[1]] = big_blind
+    game.current_bet = big_blind
+    game.turn_index = 2 % len(players)
+    POKER_GAMES[table_id] = game
+
+    await interaction.response.send_message(
+        f"♠️ Poker table `#{table_id}` is starting! Blinds collected: "
+        f"**{small_blind:,}/{big_blind:,} {TOKEN_EMOJI}**. Check your DMs for your cards."
+    )
+    await poker_refresh_table(table_id)
+    if not await game.send_private_hands():
+        await game.finish_hand(reason="A player has DMs disabled or could not be reached. All blinds have been refunded.")
+        return
+    await game.send_turn()
+
+
+@poker_group.command(name="view", description="View a poker table.")
+@app_commands.describe(table_id="Poker table number")
+async def poker_view(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647]):
+    if not await require_guild(interaction):
+        return
+    table, _ = poker_get_table(table_id, interaction.guild_id)
+    if not table:
+        await interaction.response.send_message("That poker table wasn't found.", ephemeral=True)
+        return
+    view = PokerLobbyView(table_id) if table["status"] == "waiting" else None
+    await interaction.response.send_message(embed=poker_table_embed(table_id), view=view)
+
+
+@poker_group.command(name="close", description="Close a waiting poker table.")
+@app_commands.describe(table_id="Poker table number")
+@staff_only()
+async def poker_close(interaction: discord.Interaction, table_id: app_commands.Range[int, 1, 2_147_483_647]):
+    if not await require_guild(interaction):
+        return
+    table, _ = poker_get_table(table_id, interaction.guild_id)
+    if not table or table["status"] != "waiting":
+        await interaction.response.send_message("Only a waiting poker table can be closed.", ephemeral=True)
+        return
+    with db() as conn:
+        conn.execute("UPDATE poker_tables SET status='closed' WHERE id=?", (table_id,))
+    await interaction.response.send_message(f"🔴 Poker table `#{table_id}` is closed.")
+    await poker_refresh_table(table_id)
+
+
+bot.tree.add_command(poker_group)
 
 
 @bot.tree.error
