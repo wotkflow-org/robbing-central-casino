@@ -267,11 +267,28 @@ def build_table_embed(table_id: int):
 
 @bot.event
 async def on_ready():
+    print("\\n" + "=" * 60)
+    print("ROBBING CENTRAL CASINO BOT")
+    print("=" * 60)
+    print(f"Logged in as: {bot.user} (ID: {bot.user.id})")
+    print(f"Connected servers: {len(bot.guilds)}")
+
     try:
+        local_commands = bot.tree.get_commands()
+        print(f"Commands registered locally: {len(local_commands)}")
+        for command in local_commands:
+            print(f"  /{command.name}")
+
         synced = await bot.tree.sync()
-        print(f"Logged in as {bot.user}. Synced {len(synced)} slash commands.")
+        print(f"Global slash commands synced successfully: {len(synced)}")
+        for command in synced:
+            print(f"  /{command.name}")
+
+        print("Command sync finished. Commands are registered globally.")
     except Exception as exc:
-        print(f"Command sync failed: {exc}")
+        print(f"GLOBAL SLASH COMMAND SYNC FAILED: {type(exc).__name__}: {exc}")
+
+    print("=" * 60 + "\\n")
 
 
 # -------------------- STAFF ROLE MANAGEMENT --------------------
